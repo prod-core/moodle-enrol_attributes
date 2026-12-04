@@ -21,9 +21,9 @@
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 
-const AJAX_SCRIPT = true;
+define('AJAX_SCRIPT', true);
 
-require_once(dirname(__FILE__, 3). '/config.php');
+require_once(dirname(dirname(dirname(__FILE__))) . '/config.php');
 require_once('lib.php');
 
 require_sesskey();
@@ -31,23 +31,21 @@ require_sesskey();
 $courseid = required_param('courseid', PARAM_INT);
 $instanceid = required_param('instanceid', PARAM_INT);
 
-$course = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
+$course = $DB->get_record('course', array('id' => $courseid), '*', MUST_EXIST);
 $context = context_course::instance($course->id);
 
 require_login($course);
 require_capability('enrol/attributes:config', $context);
 
-if (!$courseid || !$instanceid){
-    print_string('ajax-error', 'enrol_attributes');
-    exit;
-}
+$enrolrecord = $DB->get_record('enrol', ['id' => $instanceid], '*', MUST_EXIST);
 
-$nbenrolled = enrol_attributes_plugin::process_enrolments(null, $instanceid);
+enrol_attributes_plugin::validate_instance_course($enrolrecord, $courseid);
 
-ob_end_clean();
+$task = new \enrol_attributes\task\force_task();
+$task->set_custom_data(['instanceid' => (int)$instanceid]);
 
-if ($nbenrolled !== false){
-    echo json_encode(get_string('ajax-okforced', 'enrol_attributes', $nbenrolled));
+if (\core\task\manager::queue_adhoc_task($task, true)) {
+    echo json_encode(get_string('ajax-okforced-background', 'enrol_attributes'));
 }
 else {
     echo json_encode(get_string('ajax-error', 'enrol_attributes'));

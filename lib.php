@@ -40,12 +40,12 @@ class enrol_attributes_plugin extends enrol_plugin {
      * @param \core\event\base $event
      * @return void
      */
-    public static function handle_profile_update(\core\event\base $event){
+    public static function handle_profile_update(\core\event\base $event) {
         global $DB;
         
         // Get the affected user's ID
         $userid = $event->relateduserid ?? $event->userid;
-        if (!$userid){
+        if (!$userid) {
             return; // No user to process
         }
 
@@ -54,27 +54,23 @@ class enrol_attributes_plugin extends enrol_plugin {
         $cache->purge();
         
         // Get all active attribute enrolment instances
-        $enrol_instances = $DB->get_records('enrol', [
+        $enrol_instances = $DB->get_records('enrol', array(
             'enrol' => 'attributes',
             'status' => 0
-        ]);
+        ));
         
-        foreach ($enrol_instances as $instance){
+        foreach ($enrol_instances as $instance) {
             // Check if the user is enrolled in this course
             // CORRECCIÓN: Eliminar filtro de status para revisar todas las inscripciones, no solo las activas
-            $user_enrolment = $DB->get_record('user_enrolments', [
+            $user_enrolment = $DB->get_record('user_enrolments', array(
                 'enrolid' => $instance->id,
                 'userid' => $userid
-            ]);
+            ));
             
-            if (!$user_enrolment){
+            if (!$user_enrolment) {
                 continue; // User not enrolled
             }
-
-            $user_enrolment->courseid = $instance->courseid;
-            $user_enrolment->enrol = 'attributes';
-            $user_enrolment->lastenrol = true;
-
+            
             // Check if the user still meets the conditions
             $arraysyntax = self::attrsyntax_toarray($instance->customtext1);
             $arraysql = self::arraysyntax_tosql($arraysyntax);
@@ -83,59 +79,42 @@ class enrol_attributes_plugin extends enrol_plugin {
             $where = ' WHERE u.id = ? AND u.deleted = 0 AND ';
             
             $sql = $select . $arraysql['select'] . $where . $arraysql['where'];
-            $params = array_merge([$userid], $arraysql['params']);
+            $params = array_merge(array($userid), $arraysql['params']);
             
             $still_valid = $DB->record_exists_sql($sql, $params);
             
-            if (!$still_valid){
+            if (!$still_valid) {
                 // The user no longer meets the conditions
                 $enrol_plugin = new self();
-                
-                switch ($instance->customint1){
+
+                switch ($instance->customint1) {
                     case ENROL_ATTRIBUTES_WHENEXPIREDREMOVE:
                         // Unenrol the user and log the event
                         $enrol_plugin->unenrol_user($instance, $userid);
-                        
-                        // Trigger event
-                        $context = context_course::instance($instance->courseid);
-                        $event = \core\event\user_enrolment_deleted::create([
-                            'objectid' => $user_enrolment->id,
-                            'courseid' => $instance->courseid,
-                            'context' => $context,
-                            'relateduserid' => $userid,
-                            'other' => ['enrol' => 'attributes', 'userenrolment' => (array)$user_enrolment]
-                        ]);
-                        $event->trigger();
-                        
-                        // Remove user from groups only when completely unenrolled
-                        if ($groups = $DB->get_records('groups', ['courseid' => $instance->courseid])){
-                            foreach ($groups as $group){
-                                groups_remove_member($group->id, $userid);
-                            }
-                        }
+
+                        // B2: remove the user only from the groups configured on THIS
+                        // enrol instance (customtext1.groups), never from all course
+                        // groups. Other enrol instances may still legitimately want to
+                        // keep the user in their groups.
+                        $enrol_plugin->remove_user_from_instance_groups($instance, $userid);
                         break;
-                        
+
                     case ENROL_ATTRIBUTES_WHENEXPIREDSUSPEND:
                         // Suspend the user
                         $enrol_plugin->update_user_enrol($instance, $userid, ENROL_USER_SUSPENDED);
-                        
-                        // Trigger event
-                        $context = context_course::instance($instance->courseid);
-                        $event = \core\event\user_enrolment_updated::create([
-                            'objectid' => $user_enrolment->id,
-                            'courseid' => $instance->courseid,
-                            'context' => $context,
-                            'relateduserid' => $userid,
-                            'other' => [
-                                'enrol' => 'attributes',
-                                'status' => ENROL_USER_SUSPENDED
-                            ]
-                        ]);
-                        $event->trigger();
-                        
+
                         // No need to remove from groups when only suspended
                         break;
                 }
+            }
+            else if ($user_enrolment->status != ENROL_USER_ACTIVE) {
+                // B3: the user's enrolment is suspended (or expired) while the rule
+                // is still valid. Reactivate like the scheduled-task path does, so
+                // the event path and the cron path behave identically.
+                // (WHENEXPIREDDONOTHING instances never suspend, so there is nothing
+                // to reactivate for them.)
+                $enrol_plugin = new self();
+                $enrol_plugin->update_user_enrol($instance, $userid, ENROL_USER_ACTIVE);
             }
         }
     }
@@ -145,36 +124,36 @@ class enrol_attributes_plugin extends enrol_plugin {
      * @param \core\event\user_loggedin $event
      * @return true|void
      */
-    public static function process_login(\core\event\user_loggedin $event){
+    public static function process_login(\core\event\user_loggedin $event) {
         global $CFG, $DB;
         // we just received the event from the authentication system; check if well-formed:
-        if (!$event->userid){
+        if (!$event->userid) {
             // didn't get an user ID, return as there is nothing we can do
             return true;
         }
         if (in_array('shibboleth', get_enabled_auth_plugins())
-            && $_SERVER['SCRIPT_FILENAME'] == $CFG->dirroot . '/auth/shibboleth/index.php'){
+            && $_SERVER['SCRIPT_FILENAME'] == $CFG->dirroot . '/auth/shibboleth/index.php') {
             // we did get this event from the Shibboleth authentication plugin,
             // so let's try to make the relevant mappings, ensuring that necessary profile fields exist and Shibboleth attributes are provided:
             $customfieldrecords = $DB->get_records('user_info_field');
-            $customfields = [];
-            foreach ($customfieldrecords as $customfieldrecord){
+            $customfields = array();
+            foreach ($customfieldrecords as $customfieldrecord) {
                 $customfields[] = $customfieldrecord->shortname;
             }
-            $mapping = [];
+            $mapping = array();
             $mappings_str = explode("\n", str_replace("\r", '', get_config('enrol_attributes', 'mappings')));
-            foreach ($mappings_str as $mapping_str){
+            foreach ($mappings_str as $mapping_str) {
                 if (preg_match('/^\s*([^: ]+)\s*:\s*([^: ]+)\s*$/', $mapping_str, $matches)
                     && array_key_exists($matches[1], $_SERVER)
-                    && in_array($matches[2], $customfields)){
+                    && in_array($matches[2], $customfields)) {
                     $mapping[$matches[1]] = $matches[2];
                 }
             }
-            if (count($mapping)){
+            if (count($mapping)) {
                 // now update user profile data from Shibboleth params received as part of the event:
                 $user = $DB->get_record('user', ['id' => $event->userid], '*', MUST_EXIST);
-                foreach ($mapping as $shibattr => $fieldname){
-                    if (isset($_SERVER[$shibattr])){
+                foreach ($mapping as $shibattr => $fieldname) {
+                    if (isset($_SERVER[$shibattr])) {
                         $propertyname = 'profile_field_' . $fieldname;
                         $user->$propertyname = $_SERVER[$shibattr];
                     }
@@ -192,7 +171,7 @@ class enrol_attributes_plugin extends enrol_plugin {
      * @param int|null $instanceid
      * @return int|void
      */
-    public static function process_enrolments($event = null, $instanceid = null){
+    public static function process_enrolments($event = null, $instanceid = null) {
         global $DB;
         $nbenrolled = 0;
         $nbdbqueries = 0;
@@ -200,98 +179,101 @@ class enrol_attributes_plugin extends enrol_plugin {
         $nbpossunenrol = 0;
         $nbpossenrol = 0;
         $nbunenrolled = 0;
-        $possible_unenrolments = [];
+        $possible_unenrolments = array();
 
         $cache = cache::make('enrol_attributes', 'dbquerycache');
 
-        if ($instanceid){
+        if ($instanceid) {
             // We're processing one particular instance, making sure it's active
-            $enrol_attributes_records = $DB->get_records('enrol', [
+            $enrol_attributes_records = $DB->get_records('enrol', array(
                     'enrol'  => 'attributes',
                     'status' => 0,
                     'id'     => $instanceid
-            ]);
+            ));
         }
         else {
             // We're processing all active instances,
             // because a user just logged in
             // OR we're running the scheduled task
-            $enrol_attributes_records = $DB->get_records('enrol', [
+            $enrol_attributes_records = $DB->get_records('enrol', array(
                     'enrol'  => 'attributes',
                     'status' => 0
-            ]);
-            if (!is_null($event)){
+            ));
+            if (!is_null($event)) {
                 // This is a login triggering
-                if (!get_config('enrol_attributes', 'observelogins')){
+                if (!get_config('enrol_attributes', 'observelogins')) {
                     // Admin has decided not to process logins to save performance.
                     return;
                 }
                 // Let's check if there are any potential unenroling instances
-                /** @noinspection PhpCastIsUnnecessaryInspection */
                 $userid = (int)$event->userid;
                 $possible_unenrolments =
                         $DB->get_records_sql("SELECT id, enrolid, userid FROM {user_enrolments} WHERE userid = ? AND enrolid IN ( SELECT id FROM {enrol} WHERE enrol = 'attributes' AND customint1 > 0 ) ",
-                                [$userid]);
+                                array($userid));
             } else {
                 $possible_unenrolments =
                         $DB->get_records_sql("SELECT id, enrolid, userid FROM {user_enrolments} WHERE enrolid IN ( SELECT id FROM {enrol} WHERE enrol = 'attributes' AND customint1 > 0 ) ",
-                                []);
+                                array());
             }
         }
 
         // are we to unenrol/suspend from anywhere?
-        foreach ($possible_unenrolments as $id => $user_enrolment){
+        foreach ($possible_unenrolments as $id => $user_enrolment) {
             $nbpossunenrol++;
             // we only want output if runnning within the scheduled task
-            if (!$event && !$instanceid && $nbpossunenrol % 1000 === 0 && isset($_SERVER['argv'][0]) && is_string($_SERVER['argv'][0]) &&
-                !str_contains($_SERVER['argv'][0], 'phpunit')){
+            if (!$event && !$instanceid && $nbpossunenrol % 1000 === 0 && isset($_SERVER['argv'][0]) && is_string($_SERVER['argv'][0]) && strpos($_SERVER['argv'][0], 'phpunit') === FALSE) {
                 mtrace('-', '');
             }
 
-            $unenrol_attributes_record = $DB->get_record('enrol', [
+            $unenrol_attributes_record = $DB->get_record('enrol', array(
                     'enrol'  => 'attributes',
                     'status' => 0,
                     'id'     => $user_enrolment->enrolid
-            ]);
+            ));
 
-            if (!$unenrol_attributes_record){
+            if (!$unenrol_attributes_record) {
                 continue;
             }
 
-            if ($unenrol_attributes_record->customint1 == ENROL_ATTRIBUTES_WHENEXPIREDDONOTHING){
+            if ($unenrol_attributes_record->customint1 == ENROL_ATTRIBUTES_WHENEXPIREDDONOTHING) {
                 continue;
             }
 
             $select = 'SELECT DISTINCT u.id FROM {user} u';
-            $where = ' WHERE u.id=' . $user_enrolment->userid . ' AND u.deleted=0 AND ';
+            $where = ' WHERE u.deleted=0 AND ';
             $arraysyntax = self::attrsyntax_toarray($unenrol_attributes_record->customtext1);
             $arraysql = self::arraysyntax_tosql($arraysyntax);
+            // B1: cache key must depend on the rule SQL only, never on the user id.
+            // A user-scoped key would cache per-user result sets which go stale
+            // once the profile data changes, leaving users unenrolled/enrolled wrongly.
             $dbquerycachekey = md5($select . serialize($arraysql) . $where);
             $users_cache = $cache->get($dbquerycachekey);
-            if ($users_cache){
-                $users = unserialize($users_cache);
+            if ($users_cache) {
+                // json_decode(..., true) preserves the id keys of the encoded array.
+                $users = json_decode($users_cache, true) ?? [];
                 $nbcachequeries++;
             }
             else {
                 $users = $DB->get_records_sql($select . $arraysql['select'] . $where . $arraysql['where'],
                         $arraysql['params']);
                 $nbdbqueries++;
-                $cache->set($dbquerycachekey, serialize($users));
+                $cache->set($dbquerycachekey, json_encode($users));
             }
 
-            if (!array_key_exists($user_enrolment->userid, $users)){
+            if (!array_key_exists($user_enrolment->userid, $users)) {
                 // User is to be either unenrolled or suspended
                 $enrol_attributes_instance = new enrol_attributes_plugin();
-                if ($unenrol_attributes_record->customint1 == ENROL_ATTRIBUTES_WHENEXPIREDREMOVE){
+                if ($unenrol_attributes_record->customint1 == ENROL_ATTRIBUTES_WHENEXPIREDREMOVE) {
                     $enrol_attributes_instance->unenrol_user($unenrol_attributes_record, (int)$user_enrolment->userid);
-                    
-                    // Remove user from groups only when completely unenrolled
-                    if ($groups = $DB->get_records('groups', ['courseid' => $unenrol_attributes_record->courseid])){
-                        foreach ($groups as $group){
-                            groups_remove_member($group->id, $user_enrolment->userid);
-                        }
-                    }
-                } elseif ($unenrol_attributes_record->customint1 == ENROL_ATTRIBUTES_WHENEXPIREDSUSPEND){
+
+                    // B2: remove the user only from the groups configured on THIS
+                    // enrol instance (customtext1.groups), never from all course
+                    // groups. Other enrol instances may still legitimately want to
+                    // keep the user in their groups.
+                    // (Core unenrol_user() already purges all course groups on the
+                    // user's last enrolment; this call is the safe no-op there.)
+                    $enrol_attributes_instance->remove_user_from_instance_groups($unenrol_attributes_record, $user_enrolment->userid);
+                } elseif ($unenrol_attributes_record->customint1 == ENROL_ATTRIBUTES_WHENEXPIREDSUSPEND) {
                     $enrol_attributes_instance->update_user_enrol($unenrol_attributes_record, (int)$user_enrolment->userid,
                             ENROL_USER_SUSPENDED);
                     // No need to remove from groups when only suspended
@@ -301,27 +283,26 @@ class enrol_attributes_plugin extends enrol_plugin {
         }
 
         // are we to enrol anywhere?
-        foreach ($enrol_attributes_records as $enrol_attributes_record){
+        foreach ($enrol_attributes_records as $enrol_attributes_record) {
             $nbpossenrol++;
-            if (!$event && !$instanceid && isset($_SERVER['argv'][0]) && is_string($_SERVER['argv'][0]) &&
-                !str_contains($_SERVER['argv'][0], 'phpunit')){
+            if (!$event && !$instanceid && isset($_SERVER['argv'][0]) && is_string($_SERVER['argv'][0]) && strpos($_SERVER['argv'][0], 'phpunit') === FALSE) {
                 // we only want output if runnning within the scheduled task
                 mtrace('+', '');
             }
 
             $enroldetails = json_decode($enrol_attributes_record->customtext1 ?? '');
-            if (isset($enroldetails->rules)){
+            if (isset($enroldetails->rules)) {
                 $rules = $enroldetails->rules;
             } else {
                 // skip this record, as it is malformed
                 continue;
             }
             $configured_profilefields = explode(',', get_config('enrol_attributes', 'profilefields'));
-            foreach ($rules as $rule){
-                if (!isset($rule->param) && !isset($rule->rules)){
+            foreach ($rules as $rule) {
+                if (!isset($rule->param) && !isset($rule->rules)) {
                     continue 2; // Rule malformed.
                 }
-                if (isset($rule->param) && !in_array($rule->param, $configured_profilefields)){
+                if (isset($rule->param) && !in_array($rule->param, $configured_profilefields)) {
                     continue 2; // Rule uses a param that's not allowed in the plugin settings.
                 }
             }
@@ -329,33 +310,53 @@ class enrol_attributes_plugin extends enrol_plugin {
             $enrol_attributes_instance->name = $enrol_attributes_record->name;
 
             $select = 'SELECT DISTINCT u.id FROM {user} u';
-            if ($event){ // called by an event, i.e. user login
-                /** @noinspection PhpCastIsUnnecessaryInspection */
+            if ($event) { // called by an event, i.e. user login
                 $userid = (int)$event->userid;
-                $where = ' WHERE u.id=' . $userid;
             }
-            else { // called by scheduled task or by construct
-                $where = ' WHERE 1=1';
-            }
-            $where .= ' AND u.deleted=0 AND ';
             $arraysyntax = self::attrsyntax_toarray($enrol_attributes_record->customtext1);
             $arraysql = self::arraysyntax_tosql($arraysyntax);
-            $dbquerycachekey = md5($select . serialize($arraysql) . $where);
 
-            //TODO fix bug related to cache : users are not unenrolled
+            // B1: the cache key must be derived from the rule SQL only, without the
+            // per-login user filter. The user-scoped variant cached one user's result
+            // set under a user-specific key, so stale cached sets could keep
+            // unenrolments from ever happening (the 'users are not unenrolled' bug).
+            // We therefore cache the full rule result set and intersect it with the
+            // single user afterwards.
+            $dbquerycachekey = md5($select . serialize($arraysql));
             $users_cache = $cache->get($dbquerycachekey);
-            if ($users_cache){
-                $users = unserialize($users_cache);
+            if ($users_cache) {
+                // json_decode(..., true) preserves the id keys of the encoded array.
+                $users = json_decode($users_cache, true) ?? [];
                 $nbcachequeries++;
             } else {
-                $users = $DB->get_records_sql($select . $arraysql['select'] . $where . $arraysql['where'],
+                $users = $DB->get_records_sql($select . $arraysql['select'] . ' WHERE u.deleted=0 AND ' . $arraysql['where'],
                         $arraysql['params']);
                 $nbdbqueries++;
-                $cache->set($dbquerycachekey, serialize($users));
+                $cache->set($dbquerycachekey, json_encode($users));
             }
-            foreach ($users ?? [] as $user){
+            if ($event) {
+                // Only the logging-in user is relevant when triggered by a login event.
+                $users = array_intersect_key($users, array($userid => true));
+            }
+            foreach ($users ?? [] as $user) {
+                // json_decode(..., true) returned plain arrays, enrol_user() expects objects.
+                if (!is_object($user)) {
+                    $user = (object)$user;
+                }
                 $recovergrades = null;
-                if (is_enrolled(context_course::instance($enrol_attributes_record->courseid), $user)){
+                $ue = $DB->get_record('user_enrolments', array('enrolid' => $enrol_attributes_record->id, 'userid' => $user->id));
+                if ($ue && $ue->status != ENROL_USER_ACTIVE) {
+                    // B4: a suspended user must only be reactivated when the rule is
+                    // still valid. $users is the rule result set, so the user is
+                    // matched here; but WHENEXPIREDDONOTHING instances (customint1 == 0)
+                    // never unenrol/suspend anyone, so a suspension on those must have
+                    // a different cause (e.g. manual suspension) and must NOT be
+                    // silently undone by a rule sync.
+                    if ($enrol_attributes_record->customint1 == ENROL_ATTRIBUTES_WHENEXPIREDDONOTHING) {
+                        continue;
+                    }
+                }
+                if (is_enrolled(context_course::instance($enrol_attributes_record->courseid), $user)) {
                     $recovergrades = false; // do not try to recover grades if user is already enrolled
                 }
                 // Specify ENROL_USER_ACTIVE to ensure suspended users are reactivated
@@ -365,15 +366,14 @@ class enrol_attributes_plugin extends enrol_plugin {
                 
                 // Start modification
                 $groups = json_decode($enrol_attributes_record->customtext1, true)['groups'] ?? [];
-                foreach ($groups as $groupid){
+                foreach ($groups as $groupid) {
                     groups_add_member($groupid, $user->id);
                 }
                 // End modification
             }
         }
 
-        if (!$event && !$instanceid && isset($_SERVER['argv'][0]) && is_string($_SERVER['argv'][0]) &&
-            !str_contains($_SERVER['argv'][0], 'phpunit')){
+        if (!$event && !$instanceid && isset($_SERVER['argv'][0]) && is_string($_SERVER['argv'][0]) && strpos($_SERVER['argv'][0], 'phpunit') === FALSE) {
             // we only want output if runnning within the scheduled task
             mtrace("\n" . 'enrol_attributes : ' . $nbdbqueries . ' DB queries.');
             mtrace('enrol_attributes : ' . $nbcachequeries . ' cache queries.');
@@ -393,69 +393,91 @@ class enrol_attributes_plugin extends enrol_plugin {
      *
      * @throws coding_exception
      */
-    public function restore_group_member($instance, $groupid, $userid){
+    public function restore_group_member($instance, $groupid, $userid) {
         global $CFG;
         require_once("$CFG->dirroot/group/lib.php");
         groups_add_member($groupid, $userid);
     }
 
-    public static function attrsyntax_toarray($attrsyntax){ // TODO : protected
+    /**
+     * Removes the user from the groups configured on the given enrol instance
+     * (customtext1.groups). This is instance-scoped by design: other enrol
+     * instances of the same course may legitimately want to keep the user in
+     * their groups (B2). Core unenrol_user() already purges all course groups
+     * when the user's last enrolment in the course goes away.
+     *
+     * @param stdClass $instance enrol instance record ({enrol} row)
+     * @param int      $userid
+     */
+    public function remove_user_from_instance_groups($instance, $userid) {
+        $groups = json_decode($instance->customtext1 ?? '', true)['groups'] ?? [];
+        if (!is_array($groups)) {
+            return;
+        }
+        foreach ($groups as $groupid) {
+            if (groups_is_member($groupid, $userid)) {
+                groups_remove_member($groupid, $userid);
+            }
+        }
+    }
+
+    public static function attrsyntax_toarray($attrsyntax) { // TODO : protected
         global $DB;
 
         $attrsyntax_object = json_decode($attrsyntax);
         $rules = $attrsyntax_object->rules;
 
-        $customuserfields = [];
-        foreach ($DB->get_records('user_info_field') as $customfieldrecord){
+        $customuserfields = array();
+        foreach ($DB->get_records('user_info_field') as $customfieldrecord) {
             $customuserfields[$customfieldrecord->id] = $customfieldrecord->shortname;
         }
 
-        return [
+        return array(
                 'customuserfields' => $customuserfields,
                 'rules'            => $rules
-        ];
+        );
     }
 
-    public static function arraysyntax_tosql($arraysyntax, &$join_id = 0){
+    public static function arraysyntax_tosql($arraysyntax, &$join_id = 0) {
         global $DB;
         $select = '';
         $where = '1=1';
-        $params = [];
+        $params = array();
         $customuserfields = $arraysyntax['customuserfields'];
-        foreach ($arraysyntax['rules'] as $rule){
-            if (isset($rule->cond_op)){
+        foreach ($arraysyntax['rules'] as $rule) {
+            if (isset($rule->cond_op)) {
                 $where .= ' ' . strtoupper($rule->cond_op) . ' ';
             }
             else {
                 $where .= ' AND ';
             }
             // first just check if we have a value 'ANY' to enroll all people :
-            if (isset($rule->value) && $rule->value === 'ANY'){
+            if (isset($rule->value) && $rule->value === 'ANY') {
                 $where .= '1=1';
                 continue;
             }
-            if (isset($rule->rules)){
-                $sub_arraysyntax = [
+            if (isset($rule->rules)) {
+                $sub_arraysyntax = array(
                         'customuserfields' => $customuserfields,
                         'rules'            => $rule->rules
-                ];
+                );
                 $sub_sql = self::arraysyntax_tosql($sub_arraysyntax, $join_id);
                 $select .= ' ' . $sub_sql['select'] . ' ';
                 $where .= ' ( ' . $sub_sql['where'] . ' ) ';
                 $params = array_merge($params, $sub_sql['params']);
-            } elseif ($customkey = array_search($rule->param, $customuserfields, true)){
+            } elseif ($customkey = array_search($rule->param, $customuserfields, true)) {
                 // custom user field actually exists
                 $join_id++;
                 $data = 'd' . $join_id . '.data';
                 $select .= ' INNER JOIN {user_info_data} d' . $join_id . ' ON d' . $join_id . '.userid = u.id AND d' . $join_id . '.fieldid = ' . $customkey;
 
-                if (isset($rule->comp_op) && $rule->comp_op === 'contains'){
+                if (isset($rule->comp_op) && $rule->comp_op === 'contains') {
                     $where .= ' (' . $DB->sql_like($DB->sql_compare_text($data), '?') . ')';
                     $params[] = '%' . $rule->value . '%';
-                } elseif (isset($rule->comp_op) && $rule->comp_op === 'notcontains'){
+                } else if (isset($rule->comp_op) && $rule->comp_op === 'notcontains') {
                     $where .= ' (' . $DB->sql_compare_text($data) . ' NOT LIKE ' . $DB->sql_compare_text('?') . ')';
                     $params[] = '%' . $rule->value . '%';
-                } elseif (isset($rule->comp_op) && $rule->comp_op !== 'listitem'){
+                } else if (isset($rule->comp_op) && $rule->comp_op !== 'listitem') {
                         $where .= ' (' . $DB->sql_compare_text($data) . ' ' . strtoupper($rule->comp_op) . ' ' . $DB->sql_compare_text('?') . ')';
                         $params[] = $rule->value;
                 } else {
@@ -486,46 +508,50 @@ class enrol_attributes_plugin extends enrol_plugin {
         $where = preg_replace('/^1=1 OR/', '', $where);
         $where = preg_replace('/^1=1/', '', $where);
 
-        if($where === ''){
+        if($where === '') {
             // Must be FALSE in any database without causing syntax error
             $where = '1=0';
         } else {
             $where = " ( $where ) ";
         }
 
-        return [
+        return array(
                 'select' => $select,
                 'where'  => $where,
                 'params' => $params
-        ];
+        );
     }
 
-    public static function purge_instance($instanceid){
+    /**
+     * Validates that an enrolment instance belongs to the given course.
+     * Throws a moodle_exception if the instance does not belong to the course.
+     *
+     * @param stdClass $enrolrecord the enrol record (from the {enrol} table)
+     * @param int $courseid the course id the action was requested for
+     * @throws moodle_exception when the instance does not belong to the course
+     */
+    public static function validate_instance_course($enrolrecord, int $courseid): void {
+        if (!$enrolrecord || (int)$enrolrecord->courseid !== $courseid) {
+            throw new moodle_exception('invalidcourseid', 'error');
+        }
+    }
+
+    public static function purge_instance($instanceid) {
         global $DB;
         $enrolplugininstance = new self();
 
-        if($instanceid){
+        if($instanceid) {
             $enrol_attributes_record = $DB->get_record('enrol', ['id' => $instanceid]);
-            $enrolment_records = $DB->get_records('user_enrolments', ['enrolid'  => $enrol_attributes_record->id]);
-            foreach ($enrolment_records as $record){
+            $enrolment_records = $DB->get_recordset('user_enrolments', ['enrolid'  => $enrol_attributes_record->id]);
+            foreach ($enrolment_records as $record) {
                 $enrolplugininstance->unenrol_user($enrol_attributes_record, $record->userid);
             }
+            $enrolment_records->close();
 
             return true;
         }
 
         return false;
-    }
-
-    /**
-     * Is it possible to delete enrol instance via standard UI?
-     *
-     * @param object $instance
-     *
-     * @return bool
-     */
-    public function instance_deleteable($instance){
-        return true;
     }
 
     /**
@@ -535,38 +561,63 @@ class enrol_attributes_plugin extends enrol_plugin {
      *
      * @return moodle_url page url
      */
-    public function get_newinstance_link($courseid){
+    public function get_newinstance_link($courseid) {
         $context = context_course::instance($courseid);
 
         if (!has_capability('moodle/course:enrolconfig', $context) or !has_capability('enrol/attributes:config',
-                        $context)){
+                        $context)) {
             return null;
         }
         $configured_profilefields = explode(',', get_config('enrol_attributes', 'profilefields'));
-        if (!strlen(array_shift($configured_profilefields))){
+        if (!strlen(array_shift($configured_profilefields))) {
             // no profile fields are configured for this plugin
             return null;
         }
 
         // multiple instances supported - different roles with different password
-        return new moodle_url('/enrol/attributes/edit.php', ['courseid' => $courseid]);
+        return new moodle_url('/enrol/attributes/edit.php', array('courseid' => $courseid));
     }
 
     /**
      * Restore instance and map settings.
+     *
+     * Group ids stored in customtext1 are mapped to their newly restored
+     * counterparts via the restore 'group' mapping (populated by
+     * restore_groups_structure_step, which runs before the enrolments step).
+     * Groups that could not be mapped (e.g. groups were not included in the
+     * backup) are dropped and a debugging notice is emitted.
      *
      * @param restore_enrolments_structure_step $step
      * @param stdClass                          $data
      * @param stdClass                          $course
      * @param int                               $oldid
      */
-    public function restore_instance(restore_enrolments_structure_step $step, stdClass $data, $course, $oldid){
-        if ($step->get_task()->get_target() !== backup::TARGET_NEW_COURSE){
+    public function restore_instance(restore_enrolments_structure_step $step, stdClass $data, $course, $oldid) {
+        if ($step->get_task()->get_target() !== backup::TARGET_NEW_COURSE) {
             return false;
         }
+
+        if (!empty($data->customtext1)) {
+            $details = json_decode($data->customtext1);
+            if (isset($details->rules)) {
+                // Map the configured group ids to their restored equivalents.
+                $groupids = [];
+                foreach ($details->groups ?? [] as $oldgroupid) {
+                    if ($newgroupid = $step->get_mappingid('group', $oldgroupid)) {
+                        $groupids[] = $newgroupid;
+                    } else {
+                        debugging('enrol_attributes: group id ' . $oldgroupid .
+                                ' for instance ' . $oldid . ' could not be mapped during course restore, dropping group assignment.',
+                                DEBUG_DEVELOPER);
+                    }
+                }
+                $details->groups = $groupids;
+                $data->customtext1 = json_encode($details);
+            }
+        }
+
         $instanceid = $this->add_instance($course, (array)$data);
         $step->set_mapping('enrol', $oldid, $instanceid);
-        return true;
     }
 
     /**
@@ -576,7 +627,7 @@ class enrol_attributes_plugin extends enrol_plugin {
      *
      * @return bool
      */
-    public function can_delete_instance($instance){
+    public function can_delete_instance($instance) {
         $context = context_course::instance($instance->courseid);
 
         return has_capability('enrol/attributes:config', $context);
@@ -589,7 +640,7 @@ class enrol_attributes_plugin extends enrol_plugin {
      *
      * @return bool
      */
-    public function can_hide_show_instance($instance){
+    public function can_hide_show_instance($instance) {
         $context = context_course::instance($instance->courseid);
 
         return has_capability('enrol/attributes:config', $context);
@@ -602,23 +653,23 @@ class enrol_attributes_plugin extends enrol_plugin {
      *
      * @return array
      */
-    public function get_action_icons(stdClass $instance){
+    public function get_action_icons(stdClass $instance) {
         global $OUTPUT;
 
-        if ($instance->enrol !== 'attributes'){
+        if ($instance->enrol !== 'attributes') {
             throw new coding_exception('invalid enrol instance!');
         }
         $context = context_course::instance($instance->courseid);
 
-        $icons = [];
+        $icons = array();
 
-        if (has_capability('enrol/attributes:config', $context)){
-            $editlink = new moodle_url("/enrol/attributes/edit.php", [
+        if (has_capability('enrol/attributes:config', $context)) {
+            $editlink = new moodle_url("/enrol/attributes/edit.php", array(
                     'courseid' => $instance->courseid,
                     'id'       => $instance->id
-            ]);
+            ));
             $icons[] = $OUTPUT->action_icon($editlink,
-                    new pix_icon('i/edit', get_string('edit'), 'core', ['class' => 'icon']));
+                    new pix_icon('i/edit', get_string('edit'), 'core', array('class' => 'icon')));
         }
 
         return $icons;
@@ -632,7 +683,7 @@ class enrol_attributes_plugin extends enrol_plugin {
     * @param stdClass $instance course enrol instance
     * @return bool - true means it is possible to change enrol period and status in user_enrolments table
     */
-    public function allow_manage(stdClass $instance){
+    public function allow_manage(stdClass $instance) {
         return true;
     }
 
@@ -642,21 +693,22 @@ class enrol_attributes_plugin extends enrol_plugin {
      * By defaults looks for manage.php file and tests for manage capability.
      *
      * @param navigation_node $instancesnode
-     * @param stdClass        $instance
+     * @param stdClass $instance
      *
-     * @return void
+     * @return moodle_url;
+     * @throws \coding_exception|\moodle_exception
      */
-    public function add_course_navigation($instancesnode, stdClass $instance){
-        if ($instance->enrol !== 'attributes'){
+    public function add_course_navigation($instancesnode, stdClass $instance) {
+        if ($instance->enrol !== 'attributes') {
             throw new coding_exception('Invalid enrol instance type!');
         }
 
         $context = context_course::instance($instance->courseid);
-        if (has_capability('enrol/attributes:config', $context)){
-            $managelink = new moodle_url('/enrol/attributes/edit.php', [
+        if (has_capability('enrol/attributes:config', $context)) {
+            $managelink = new moodle_url('/enrol/attributes/edit.php', array(
                     'courseid' => $instance->courseid,
                     'id'       => $instance->id
-            ]);
+            ));
             $instancesnode->add($this->get_instance_name($instance), $managelink, navigation_node::TYPE_SETTING);
         }
     }

@@ -21,7 +21,7 @@
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 
-const AJAX_SCRIPT = true;
+define('AJAX_SCRIPT', true);
 
 require_once(dirname(__FILE__, 3) . '/config.php');
 require_once('lib.php');
@@ -31,14 +31,21 @@ require_sesskey();
 $courseid = required_param('courseid', PARAM_INT);
 $instanceid = required_param('instanceid', PARAM_INT);
 
-$course = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
+$course = $DB->get_record('course', array('id' => $courseid), '*', MUST_EXIST);
 $context = context_course::instance($course->id);
 
 require_login($course);
 require_capability('enrol/attributes:config', $context);
 
-if (enrol_attributes_plugin::purge_instance($instanceid)){
-    echo json_encode(get_string('ajax-okpurged', 'enrol_attributes'));
+$enrolrecord = $DB->get_record('enrol', ['id' => $instanceid], '*', MUST_EXIST);
+
+enrol_attributes_plugin::validate_instance_course($enrolrecord, $courseid);
+
+$task = new \enrol_attributes\task\purge_task();
+$task->set_custom_data(['instanceid' => (int)$instanceid]);
+
+if (\core\task\manager::queue_adhoc_task($task, true)) {
+    echo json_encode(get_string('ajax-okpurged-background', 'enrol_attributes'));
 }
 else {
     echo json_encode(get_string('ajax-error', 'enrol_attributes'));
